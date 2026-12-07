@@ -472,6 +472,32 @@ class HyprlandWindow:
 
         return None
 
+    """ debug
+    @staticmethod
+    def debug_test() -> None:
+        """Diagnostic helper: prints detected window info and tests focusing after 3s."""
+        env = HyprlandWindow._hypr_env()
+        print(f"HYPRLAND_INSTANCE_SIGNATURE: {env.get('HYPRLAND_INSTANCE_SIGNATURE') if env else None}")
+        print(f"Ancestor PIDs: {HyprlandWindow._ancestor_pids()}")
+        addr = HyprlandWindow.current_address()
+        print(f"Detected window address: {addr}")
+
+        clients = HyprlandWindow._hyprctl_json("clients", env=env)
+        if isinstance(clients, list):
+            target = next((c for c in clients if c.get("address") == addr), None)
+            if target:
+                print(
+                    f"Matched client: class={target.get('class')!r} "
+                    f"title={target.get('title')!r} pid={target.get('pid')} "
+                    f"workspace={target.get('workspace', {}).get('name')!r} "
+                    f"floating={target.get('floating')}"
+                )
+
+        print("Switch to another window/workspace now — focusing back in 3 seconds...")
+        time.sleep(3)
+        ok, msg = HyprlandWindow.focus(addr)
+        print(f"Focus result: ok={ok}, response={msg!r}")
+    """
 
 # ---------------------------------------------------------------------------
 # InputHandler — raw-mode keyboard; always used as a context manager.
@@ -947,6 +973,13 @@ controls:
         help="enable terminal bell on completion (off by default)",
     )
 
+    """ debug
+    parser.add_argument(
+        "--test-focus", action="store_true",
+        help="print Hyprland window detection info and test focusing after 3s",
+    )
+    """
+
     # Mode flags are also mutually exclusive.
     mode_grp = parser.add_mutually_exclusive_group()
     mode_grp.add_argument("-p", "--pomodoro", metavar="W,B",
@@ -970,6 +1003,11 @@ def main() -> None:
     parser  = _build_parser()
     args    = parser.parse_args()
 
+    """ debug
+    if args.test_focus:
+        HyprlandWindow.debug_test()
+        return
+    """
     config  = ClockConfig(
         focus        = args.focus,
         bold         = args.bold,
