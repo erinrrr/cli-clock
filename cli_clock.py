@@ -10,6 +10,7 @@ SEGMENTS*     – Pure data; glyph tables are module-level constants, not re-cre
 TimerState    – Encapsulates ALL pause/resume/elapsed logic in one place.
 ResizeWatcher – Owns the SIGWINCH signal and exposes a clean polling API.
 Terminal      – Stateless static helpers for low-level I/O (no subprocess).
+HyprlandWindow – Resolves and focuses the hosting Hyprland window (including scratchpads).
 InputHandler  – Context manager for raw-mode keyboard input.
 Renderer      – Composable rendering primitives; queries terminal size once per frame.
 Mode functions– Thin orchestrators; contain no timer math and no rendering primitives.
@@ -27,6 +28,11 @@ import argparse
 from datetime import datetime
 from dataclasses import dataclass
 from typing import Optional, Tuple
+
+import json
+import shutil
+import subprocess
+import socket
 
 # ---------------------------------------------------------------------------
 # Platform guard — checked in main(), NOT at import time.
@@ -54,7 +60,8 @@ class Colors:
     MAGENTA = "\033[95m"
     CYAN    = "\033[96m"
     GRAY    = "\033[90m"
-    WHITE   = "\033[97m"
+    #WHITE   = "\033[97m"
+    WHITE   = "\033[37m"
     BLACK   = "\033[30m"
 
 
@@ -170,11 +177,7 @@ class TimerState:
             self._elapsed = time.monotonic() - self._start
 
     def toggle_pause(self) -> None:
-        """Pause if running; resume if paused.
-
-        On resume, shift _start forward by the duration of the pause so
-        that elapsed time continues from where it stopped without a jump.
-        """
+        """Pause if running; resume if paused."""
         if self._paused:
             self._start += time.monotonic() - self._pause_start
             self._paused = False
@@ -241,6 +244,233 @@ class Terminal:
             sys.stdout.write("\a")
             sys.stdout.flush()
             time.sleep(interval)
+
+
+# ---------------------------------------------------------------------------
+# HyprlandWindow — resolves and focuses the terminal window under Hyprland.
+# ---------------------------------------------------------------------------
+class HyprlandWindow:
+    """Static helpers to detect and focus the hosting Hyprland window."""
+
+    @staticmethod
+    def _hypr_env() -> Optional[dict]:
+        """Return an env dict with a verified live HYPRLAND_INSTANCE_SIGNATURE."""
+        if not shutil.which("hyprctl"):
+            return None
+
+        env = os.environ.copy()
+        runtime_dir = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+        hypr_dir = os.path.join(runtime_dir, "hypr")
+
+        sig = env.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+        if sig and os.path.exists(os.path.join(hypr_dir, sig, ".socket.sock")):
+            return env
+
+        # Auto-discover newest live Hyprland socket (fixes foot --server / systemd)
+        try:
+            candidates = []
+            for entry in os.scandir(hypr_dir):
+                sock = os.path.join(entry.path, ".socket.sock")
+                if entry.is_dir() and os.path.exists(sock):
+                    candidates.append((os.path.getmtime(sock), entry.name))
+            if candidates:
+                candidates.sort(reverse=True)
+                env["HYPRLAND_INSTANCE_SIGNATURE"] = candidates[0][1]
+                return env
+        except OSError:
+            pass
+
+        return env if sig else None
+
+    @staticmethod
+    def _hyprctl_json(*args: str, env: Optional[dict] = None) -> object:
+        env = env or HyprlandWindow._hypr_env()
+        if not env:
+            return None
+        try:
+            out = subprocess.check_output(
+                ["hyprctl", *args, "-j"],
+                env=env,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            return json.loads(out)
+        except (subprocess.SubprocessError, json.JSONDecodeError, OSError):
+            return None
+
+    @staticmethod
+    def _send_socket(cmd: str, env: dict) -> Optional[str]:
+        runtime_dir = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+        sig = env.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+        sock_path = os.path.join(runtime_dir, "hypr", sig, ".socket.sock")
+        if not sig or not os.path.exists(sock_path):
+            return None
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(1.0)
+                sock.connect(sock_path)
+                sock.sendall(cmd.encode("utf-8"))
+                chunks = []
+                while True:
+                    data = sock.recv(4096)
+                    if not data:
+                        break
+                    chunks.append(data)
+            return b"".join(chunks).decode("utf-8", errors="replace").strip()
+        except OSError:
+            return None
+
+    @staticmethod
+    def _eval_lua_dispatch(expr: str, env: dict) -> Tuple[bool, str]:
+        """Send a raw `dispatch <lua_expr>` command over Hyprland's socket (or hyprctl)."""
+        msg = HyprlandWindow._send_socket(f"dispatch {expr}", env)
+        if msg is None:
+            try:
+                res = subprocess.run(
+                    ["hyprctl", "dispatch", expr],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                msg = (res.stdout or res.stderr).strip()
+            except OSError as exc:
+                return False, str(exc)
+
+        lower = msg.lower()
+        ok = (
+            not lower.startswith("error")
+            and "invalid dispatcher" not in lower
+            and "expected a dispatcher" not in lower
+        )
+        return ok, msg or "ok"
+
+    @staticmethod
+    def focus(address: Optional[str]) -> Tuple[bool, str]:
+        """Switch to and focus the Hyprland window at `address`."""
+        if not address:
+            return False, "no window address captured"
+
+        env = HyprlandWindow._hypr_env()
+        if not env:
+            return False, "Hyprland socket unavailable"
+
+        clients = HyprlandWindow._hyprctl_json("clients", env=env)
+        if not isinstance(clients, list):
+            return False, "failed to query hyprctl clients"
+
+        target = next(
+            (
+                c for c in clients
+                if isinstance(c, dict) and str(c.get("address", "")).strip() == address
+            ),
+            None,
+        )
+        if not target:
+            return False, f"window {address} no longer exists"
+
+        # Reveal special workspace (scratchpad) only if not already visible
+        ws_name = target.get("workspace", {}).get("name", "")
+        if isinstance(ws_name, str) and ws_name.startswith("special:"):
+            monitors = HyprlandWindow._hyprctl_json("monitors", env=env)
+            already_visible = isinstance(monitors, list) and any(
+                isinstance(m, dict)
+                and m.get("specialWorkspace", {}).get("name") == ws_name
+                for m in monitors
+            )
+            if not already_visible:
+                special_short = json.dumps(ws_name.split(":", 1)[1])
+                ws_expr = (
+                    "(function() "
+                    "local w = hl.dsp.workspace "
+                    "if type(w) == 'table' then "
+                    "  for _, k in ipairs({'toggle_special', 'special', 'toggle_special_workspace'}) do "
+                    "    if w[k] ~= nil then "
+                    f"      local ok, r = pcall(w[k], {special_short}) "
+                    "      if ok then return r or hl.dsp.no_op() end "
+                    f"      local ok2, r2 = pcall(w[k], {{name = {special_short}}}) "
+                    "      if ok2 then return r2 or hl.dsp.no_op() end "
+                    "    end "
+                    "  end "
+                    "end "
+                    "return hl.dsp.no_op() "
+                    "end)()"
+                )
+                HyprlandWindow._eval_lua_dispatch(ws_expr, env)
+
+        addr_sel = json.dumps(f"address:{address}")
+        focus_expr = (
+            "(function() "
+            f"local res = hl.dsp.focus({{window = {addr_sel}}}) "
+            "if res ~= nil then return res end "
+            "return hl.dsp.no_op() "
+            "end)()"
+        )
+
+        ok, msg = HyprlandWindow._eval_lua_dispatch(focus_expr, env)
+        if ok and target.get("floating"):
+            HyprlandWindow._eval_lua_dispatch("hl.dsp.window.bring_to_top()", env)
+        return ok, msg
+    @staticmethod
+    def _ancestor_pids() -> list[int]:
+        pids = []
+        pid = os.getpid()
+        visited = set()
+        while pid > 1 and pid not in visited:
+            pids.append(pid)
+            visited.add(pid)
+            try:
+                with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as f:
+                    stat = f.read()
+                after_comm = stat.rsplit(")", 1)[1].split()
+                pid = int(after_comm[1])
+            except (OSError, IndexError, ValueError):
+                break
+        return pids
+
+    @staticmethod
+    def current_address(retries: int = 4, delay: float = 0.05) -> Optional[str]:
+        """Return the Hyprland window address hosting this terminal, if any."""
+        env = HyprlandWindow._hypr_env()
+        if not env:
+            return None
+
+        ancestors = HyprlandWindow._ancestor_pids()
+
+        for attempt in range(retries):
+            clients = HyprlandWindow._hyprctl_json("clients", env=env)
+            if isinstance(clients, list):
+                pid_to_clients: dict[int, list[dict]] = {}
+                for client in clients:
+                    if isinstance(client, dict) and "pid" in client and "address" in client:
+                        pid_to_clients.setdefault(int(client["pid"]), []).append(client)
+
+                active = HyprlandWindow._hyprctl_json("activewindow", env=env)
+                active_addr = (
+                    str(active["address"]).strip()
+                    if isinstance(active, dict) and active.get("address")
+                    else None
+                )
+
+                for pid in ancestors:
+                    if pid in pid_to_clients:
+                        matches = pid_to_clients[pid]
+                        if len(matches) == 1:
+                            return str(matches[0]["address"]).strip()
+                        if active_addr and any(
+                            str(c["address"]).strip() == active_addr for c in matches
+                        ):
+                            return active_addr
+                        best = min(matches, key=lambda c: c.get("focusHistoryID", 999))
+                        return str(best["address"]).strip()
+
+                if attempt == retries - 1 and active_addr:
+                    return active_addr
+
+            if attempt < retries - 1:
+                time.sleep(delay)
+
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -602,6 +832,7 @@ def timer_mode(
     total_seconds: int,
     config: ClockConfig,
     watcher: ResizeWatcher,
+    window_address: Optional[str] = None,
 ) -> None:
     """Single countdown timer session."""
     Terminal.clear()
@@ -609,8 +840,10 @@ def timer_mode(
         interrupted = _countdown_session(
             total_seconds, "Countdown Timer", Colors.YELLOW, config, watcher, kbd
         )
-    if config.bell_enabled and not interrupted:
-        Terminal.ring_bell()
+    if not interrupted:
+        HyprlandWindow.focus(window_address)
+        if config.bell_enabled:
+            Terminal.ring_bell()
 
 
 def pomodoro_mode(
@@ -618,6 +851,7 @@ def pomodoro_mode(
     break_minutes: int,
     config: ClockConfig,
     watcher: ResizeWatcher,
+    window_address: Optional[str] = None,
 ) -> None:
     """Alternating work/break Pomodoro sessions.
 
@@ -639,6 +873,7 @@ def pomodoro_mode(
                 )
                 if interrupted:
                     break
+                HyprlandWindow.focus(window_address)
                 if config.bell_enabled:
                     Terminal.ring_bell()
                 time.sleep(2)
@@ -654,6 +889,7 @@ def pomodoro_mode(
                 )
                 if interrupted:
                     break
+                HyprlandWindow.focus(window_address)
                 if config.bell_enabled:
                     Terminal.ring_bell()
                 time.sleep(2)
@@ -733,6 +969,7 @@ def main() -> None:
 
     parser  = _build_parser()
     args    = parser.parse_args()
+
     config  = ClockConfig(
         focus        = args.focus,
         bold         = args.bold,
@@ -755,7 +992,8 @@ def main() -> None:
                 parser.error("--pomodoro: both values must be integers")
             if work_min <= 0 or break_min <= 0:
                 parser.error("--pomodoro: both values must be positive")
-            pomodoro_mode(work_min, break_min, config, watcher)
+            window_address = HyprlandWindow.current_address()
+            pomodoro_mode(work_min, break_min, config, watcher, window_address)
 
         elif args.stopwatch:
             stopwatch_mode(config, watcher)
@@ -767,7 +1005,8 @@ def main() -> None:
                 parser.error(f"--timer: {exc}")
             if total <= 0:
                 parser.error("--timer: duration must be greater than zero")
-            timer_mode(total, config, watcher)
+            window_address = HyprlandWindow.current_address()
+            timer_mode(total, config, watcher, window_address)
 
         else:
             clock_mode(config, watcher)
